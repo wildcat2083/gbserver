@@ -1,11 +1,16 @@
-"""Read-only bridge between the ROM and the lab. Call tick() after each pyboy.tick().
+"""Bridge between the ROM and the lab. Call tick() after each pyboy.tick().
 
 Run as a script with a menu number, this file does the checks and prints two
-lines. It only reports up/down: no addresses, because the game may be public.
+lines. No addresses are shown, because the game may be public.
+
+Actions (5-7) only run with NETCONTROL=1, at most once per COOLDOWN seconds
+across all rooms, using an SSH key that the Pi-holes limit to these commands.
 """
+import os
 import socket
 import subprocess
 import sys
+import time
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -38,6 +43,62 @@ MENU = {
         ("LOOKUPS", lambda: dns(H["dns"], "cloudflare.com"))],
 }
 
+DATA = Path(__file__).resolve().parent.parent / "gbserver-data"
+COOLDOWN = 300
+ACTIONS = {5: "pause", 6: "dns", 7: "dns2"}
+
+def remote(name, command):
+    try:
+        r = subprocess.run(["ssh", "-i", str(DATA / "netcontrol_key"), "-o", "BatchMode=yes",
+                            "-o", "ConnectTimeout=3", "netctl@" + H[name], command],
+                           capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+def action(number):
+    """Run one action and return the two lines to show."""
+    import fcntl  # Linux only; imported here so the Windows build still loads
+    if os.getenv("NETCONTROL") != "1":
+        return "Controls are off", "on this server"
+    with open(DATA / "netcontrol.stamp", "a+") as stamp:
+        try:
+            fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "Someone else is", "using controls"
+        stamp.seek(0)
+        try:
+            left = COOLDOWN - (time.time() - float(stamp.read()))
+        except ValueError:
+            left = 0
+        if left > 0:
+            return "Cooling down", f"wait {int(left) + 1} sec"
+
+        def used():
+            stamp.seek(0)
+            stamp.truncate()
+            stamp.write(str(time.time()))
+            stamp.flush()
+
+        if ACTIONS[number] == "pause":
+            used()
+            done = [remote("dns", "pause"), remote("dns2", "pause")]
+            if all(done):
+                return "Ads allowed for", "60 seconds"
+            return ("Only one paused" if any(done) else "Pause FAILED"), "Check the lab"
+
+        target = ACTIONS[number]
+        other = "dns2" if target == "dns" else "dns"
+        if not dns(H[other]):
+            return f"{other} is DOWN", "Not restarting"
+        used()
+        if remote(target, "restart"):
+            for _ in range(8):
+                if dns(H[target]):
+                    return f"{target} restarted", "All is well"
+                time.sleep(1)
+        return f"{target} restart", "FAILED"
+
 def encode(text):
     """ASCII to the game's character set (letters, digits, space, colon)."""
     out = []
@@ -65,23 +126,26 @@ class NetBridge:
         self.command = [sys.executable, __file__]
         self.proc = None
         self.seen = 0
+        self.running = 0
 
     def tick(self):
         cmd = self.pyboy.memory[self.cmd]
         if cmd != self.seen:            # new request (or cleared)
             self.seen = cmd
-            if self.proc:
+            if self.proc and self.running not in ACTIONS:  # never cut an action off
                 self.proc.kill()
                 self.proc.wait()
                 self.proc = None
-            if cmd in MENU:
+            if self.proc is None and (cmd in MENU or cmd in ACTIONS):
+                self.running = cmd
                 self.proc = subprocess.Popen(self.command + [str(cmd)],
                                              stdout=subprocess.PIPE, text=True)
         if self.proc and self.proc.poll() is not None:
             lines = self.proc.stdout.read().splitlines()
             self.proc.stdout.close()
             self.proc = None
-            if len(lines) == 2:
+            # a late reply to an abandoned request is dropped
+            if len(lines) == 2 and self.pyboy.memory[self.cmd] == self.running:
                 # 0x4F = next line, 0x50 = end of string
                 data = encode(lines[0][:17]) + [0x4F] + encode(lines[1][:17]) + [0x50]
                 for i, byte in enumerate(data):
@@ -89,5 +153,9 @@ class NetBridge:
                 self.pyboy.memory[self.result] = 1
 
 if __name__ == "__main__":
-    for label, check in MENU[int(sys.argv[1])]:
-        print(f"{label}: {'UP' if check() else 'DOWN'}")
+    number = int(sys.argv[1])
+    if number in ACTIONS:
+        print(*action(number), sep="\n")
+    else:
+        for label, check in MENU[number]:
+            print(f"{label}: {'UP' if check() else 'DOWN'}")
