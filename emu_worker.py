@@ -63,6 +63,7 @@ def run_worker(cmd_queue, out_queue, roms_dir, saves_dir, sound_sample_rate,
                 return data[0] if data else 0
     from debug_core import DebugCore
     from config import rom_symbols_path
+    from netbridge import NetBridge
     try:
         from boytacean.pyboy import PyBoyV2 as Boytacean
         boytacean_available = True
@@ -99,6 +100,7 @@ def run_worker(cmd_queue, out_queue, roms_dir, saves_dir, sound_sample_rate,
 
     rtc_io = None
     rtc_has_rtc = False
+    bridge = bridge_for = None
 
     frame_no = 0
     autosave_every = 60 * 60 * autosave_interval_minutes
@@ -696,6 +698,16 @@ def run_worker(cmd_queue, out_queue, roms_dir, saves_dir, sound_sample_rate,
             # a deferred stop/load ran while held at a breakpoint inside tick()
             continue
         dbg.after_frame()
+        if os.getenv("NETBRIDGE") == "1":
+            if bridge_for is not pyboy:
+                bridge_for, bridge = pyboy, None
+                sym = rom_symbols_path(rom_path)
+                try:
+                    bridge = NetBridge(pyboy, sym) if sym else None
+                except (OSError, KeyError):
+                    pass
+            if bridge:
+                bridge.tick()
 
         if active_cheats:
             try:
