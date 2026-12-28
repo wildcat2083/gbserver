@@ -84,7 +84,7 @@ def action(number):
             used()
             done = [remote("dns", "pause"), remote("dns2", "pause")]
             if all(done):
-                return "Ads allowed for", "60 seconds"
+                return "Ads allowed for", "5 minutes"
             return ("Only one paused" if any(done) else "Pause FAILED"), "Check the lab"
 
         target = ACTIONS[number]
